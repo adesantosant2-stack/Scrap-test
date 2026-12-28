@@ -38,6 +38,8 @@ const throwIfAborted = (signal) => {
 
 const friendlyError = (error) => {
   if (error?.friendly && error.message) return error.message;
+  if (error?.code === 'E_EMB') return 'ID pemutar tidak sah atau sudah kedaluwarsa. Muat ulang halaman induk.';
+  if (error?.code === 'E_REF') return 'Permintaan ditolak: halaman induk atau Referer tidak diizinkan.';
   if (error?.code === 'E_RATE' || error?.status === 429) return 'Terlalu banyak permintaan. Tunggu sebentar, lalu coba lagi.';
   if (error?.status === 401 || error?.status === 403) return 'Izin streaming ditolak atau sudah kedaluwarsa. Coba lagi.';
   if (error?.name === 'TypeError') return 'Koneksi ke server terputus. Periksa jaringan, lalu coba lagi.';
@@ -76,7 +78,7 @@ async function solvePuzzle(seed, difficulty, signal) {
   throw fail('Teka-teki keamanan tidak selesai. Coba lagi.');
 }
 
-export function initStreamPlayer() {
+export function initStreamPlayer(options = {}) {
   const byId = (id) => document.getElementById(id);
   const els = {
     player: byId('player'),
@@ -129,6 +131,9 @@ export function initStreamPlayer() {
     inView: true,
     idleTimer: 0,
     fatal: false,
+    embed: typeof options.embedId === 'string' && options.embedId ? options.embedId : null,
+    embedFixed: Boolean(options.embedId),
+    embedExp: Number(options.embedExp) || 0,
   };
 
   function emitStatus(phase, extra = {}) {
@@ -167,7 +172,7 @@ export function initStreamPlayer() {
       method: 'POST',
       cache: 'no-store',
       credentials: 'same-origin',
-      referrerPolicy: 'same-origin',
+      referrerPolicy: 'origin',
       redirect: 'error',
       signal,
       headers: { 'content-type': 'application/json', ...headers },
@@ -219,29 +224,68 @@ export function initStreamPlayer() {
     updateChapterUI(0);
   }
 
+  async function ensureEmbed(signal) {
+    if (state.embed && (state.embedFixed || Date.now() < state.embedExp - 4000)) return;
+    const response = await post({ o: 'emb' }, {}, signal);
+    if (!response.ok) throw await readError(response);
+    const data = await response.json();
+    if (!data?.i) throw fail('ID pemutar dari server tidak lengkap.');
+    state.embed = String(data.i);
+    state.embedExp = Number(data.e) || Date.now() + 240_000;
+  }
+
   async function ensureSession(signal) {
     if (state.session && state.meta && Date.now() < state.sessionExp - 4000) return;
     if (!window.crypto?.subtle) throw fail('Halaman ini butuh HTTPS atau localhost agar Web Crypto aktif.');
     if (!state.fid) state.fid = await computeFingerprint();
 
-    setPhase('challenge');
-    const challengeResponse = await post({ o: 'ch', f: state.fid }, {}, signal);
-    if (!challengeResponse.ok) throw await readError(challengeResponse);
-    const challenge = await challengeResponse.json();
-    if (!challenge?.c || !challenge?.s) throw fail('Respons tantangan tidak lengkap.');
-    throwIfAborted(signal);
-    const nonce = await solvePuzzle(challenge.s, challenge.d, signal);
-    throwIfAborted(signal);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await ensureEmbed(signal);
+      throwIfAborted(signal);
 
-    setPhase('session');
-    const sessionResponse = await post({ o: 'ses', c: challenge.c, n: nonce, f: state.fid }, {}, signal);
-    if (!sessionResponse.ok) throw await readError(sessionResponse);
-    const session = await sessionResponse.json();
-    if (!session?.t || !session?.m) throw fail('Respons sesi tidak lengkap.');
-    state.session = session.t;
-    state.sessionExp = Number(session.e) || Date.now() + 600_000;
-    setupMeta(normalizeMeta(session.m));
-    emitStatus(state.phase);
+      setPhase('challenge');
+      const challengeResponse = await post({ o: 'ch', f: state.fid, i: state.embed }, {}, signal);
+      if (!challengeResponse.ok) {
+        const error = await readError(challengeResponse);
+        if (challengeResponse.status === 401 && error.code === 'E_EMB' && !state.embedFixed && attempt === 0) {
+          state.embed = null;
+          state.embedExp = 0;
+          state.session = null;
+          continue;
+        }
+        throw error;
+      }
+      const challenge = await challengeResponse.json();
+      if (!challenge?.c || !challenge?.s) throw fail('Respons tantangan tidak lengkap.');
+      throwIfAborted(signal);
+      const nonce = await solvePuzzle(challenge.s, challenge.d, signal);
+      throwIfAborted(signal);
+
+      setPhase('session');
+      const sessionResponse = await post(
+        { o: 'ses', c: challenge.c, n: nonce, f: state.fid, i: state.embed },
+        {},
+        signal,
+      );
+      if (!sessionResponse.ok) {
+        const error = await readError(sessionResponse);
+        if (sessionResponse.status === 401 && error.code === 'E_EMB' && !state.embedFixed && attempt === 0) {
+          state.embed = null;
+          state.embedExp = 0;
+          state.session = null;
+          continue;
+        }
+        throw error;
+      }
+      const session = await sessionResponse.json();
+      if (!session?.t || !session?.m) throw fail('Respons sesi tidak lengkap.');
+      state.session = session.t;
+      state.sessionExp = Number(session.e) || Date.now() + 600_000;
+      setupMeta(normalizeMeta(session.m));
+      emitStatus(state.phase);
+      return;
+    }
+    throw fail('Izin streaming ditolak. Coba lagi.');
   }
 
   async function leaseAndRead(part, signal) {

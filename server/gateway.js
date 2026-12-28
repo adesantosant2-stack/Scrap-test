@@ -2,11 +2,13 @@
  * Gateway streaming Ayun.
  *
  * Satu pintu untuk seluruh siklus:
- *   ch  -> tantangan proof-of-work
- *   ses -> verifikasi PoW, terbitkan sesi + metadata film
+ *   emb -> terbitkan ID halaman pemutar (embed) tersegel + berbatas waktu untuk origin induk
+ *   ch  -> tantangan proof-of-work (wajib membawa ID embed)
+ *   ses -> verifikasi PoW, terbitkan sesi + metadata film (wajib membawa ID embed)
  *   ls  -> sewa tiket pemutar berumur pendek (10-15 dtk) + kunci AES per permintaan
  *   rd  -> kirim potongan media terenkripsi AES-256-GCM (init atau segmen)
  *
+ * Setiap permintaan wajib membawa header Referer dari origin yang diizinkan.
  * tidak ada berkas media yang bisa diakses lewat URL statis.
  */
 import crypto from 'node:crypto';
@@ -27,6 +29,7 @@ const TOKEN_TTL_MS = clampInt(process.env.TOKEN_TTL_SECONDS, 10, 15, 12) * 1000;
 const SESSION_TTL_MS = clampInt(process.env.SESSION_TTL_SECONDS, 60, 3600, 900) * 1000;
 const POW_DIFFICULTY = clampInt(process.env.POW_DIFFICULTY, 1, 5, 3);
 const CHALLENGE_TTL_MS = clampInt(process.env.CHALLENGE_TTL_SECONDS, 10, 120, 45) * 1000;
+const EMBED_TTL_MS = clampInt(process.env.EMBED_TTL_SECONDS, 30, 3600, 300) * 1000;
 
 // Rahasia pengembangan. Di produksi, isi MEDIA_MASTER_SECRET di dashboard Vercel.
 const MASTER_SECRET = process.env.MEDIA_MASTER_SECRET || 'ayun-dev-secret-ganti-di-produksi';
@@ -151,6 +154,28 @@ function unseal(token, kind) {
   }
 }
 
+/**
+ * Terbitkan ID halaman pemutar (embed): tersegel AES-256-GCM, berbatas waktu,
+ * dan terikat ke origin induk yang diizinkan (dipakai sebagai frame-ancestors).
+ */
+export function createEmbedToken(parentOrigin, ttlMs = EMBED_TTL_MS) {
+  const origin = normalizeOrigin(parentOrigin);
+  if (!origin) throw new Error('Origin induk tidak valid.');
+  const defaultSeconds = Math.round(EMBED_TTL_MS / 1000);
+  const seconds = clampInt(Math.round(Number(ttlMs) / 1000), 10, 3600, defaultSeconds);
+  const token = seal('emb', { a: origin }, seconds * 1000);
+  return { token, origin, exp: Date.now() + seconds * 1000, ttl: seconds };
+}
+
+/** Buka ID embed tanpa memeriksa daftar izin; pemanggil wajib memeriksa origin-nya. */
+export function verifyEmbedToken(token) {
+  const opened = unseal(token, 'emb');
+  if (!opened.ok) return { ok: false };
+  const origin = normalizeOrigin(opened.data.a);
+  if (!origin) return { ok: false };
+  return { ok: true, data: { ...opened.data, a: origin }, origin };
+}
+
 function markUsed(jti, exp) {
   if (!jti || typeof exp !== 'number') return;
   usedTokens.set(jti, exp);
@@ -177,29 +202,85 @@ function clientIp(headers) {
   return String(headers['x-real-ip'] || 'local').slice(0, 64);
 }
 
+function normalizeOrigin(value) {
+  const text = String(value || '').trim();
+  if (!text) return null;
+  try {
+    const url = new URL(text.includes('://') ? text : `https://${text}`);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return url.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function hostOf(origin) {
+  try {
+    return new URL(origin).host.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function parseOriginList(value) {
+  const list = [];
+  for (const part of String(value || '').split(',')) {
+    const origin = normalizeOrigin(part);
+    if (origin) list.push(origin);
+  }
+  return list;
+}
+
+/** Semua host yang boleh memanggil gateway: host aplikasi sendiri + origin induk yang diizinkan. */
+function allowedHostSet(headers) {
+  const set = new Set();
+  const add = (value) => {
+    for (const part of String(value || '').split(',')) {
+      const origin = normalizeOrigin(part);
+      const host = origin ? hostOf(origin) : null;
+      if (host) set.add(host);
+    }
+  };
+  add(headers['x-forwarded-host']);
+  add(headers.host);
+  add(process.env.AYUN_ALLOWED_ORIGINS);
+  add(process.env.AYUN_ALLOWED_PARENTS);
+  return set;
+}
+
+function refererOrigin(headers) {
+  const raw = headers.referer || headers.referrer;
+  if (!raw) return null;
+  try {
+    const url = new URL(String(raw));
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return url.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 function sameOrigin(headers) {
   const origin = headers.origin;
   if (!origin) return true;
-  const allowed = new Set();
-  const addHosts = (value) => {
-    for (const part of String(value || '').split(',')) {
-      const host = part.trim().toLowerCase();
-      if (!host) continue;
-      try {
-        allowed.add(new URL(host.includes('://') ? host : `https://${host}`).host.toLowerCase());
-      } catch {
-        // Abaikan entri yang bukan host valid.
-      }
-    }
-  };
-  addHosts(headers['x-forwarded-host']);
-  addHosts(headers.host);
-  addHosts(process.env.AYUN_ALLOWED_ORIGINS);
-  try {
-    return allowed.has(new URL(origin).host.toLowerCase());
-  } catch {
-    return false;
-  }
+  const host = hostOf(String(origin));
+  if (!host) return false;
+  return allowedHostSet(headers).has(host);
+}
+
+/** Hotlink protection: Referer wajib ada dan berasal dari origin yang diizinkan. */
+function refererAllowed(headers) {
+  const origin = refererOrigin(headers);
+  if (!origin) return false;
+  const host = hostOf(origin);
+  if (!host) return false;
+  return allowedHostSet(headers).has(host);
+}
+
+export function embedParentAllowed(headers, parentOrigin) {
+  const host = hostOf(String(parentOrigin || ''));
+  if (!host) return false;
+  return allowedHostSet(headers).has(host);
 }
 
 const baseHeaders = {
@@ -251,12 +332,28 @@ function publicMeta(meta) {
   };
 }
 
+async function opEmbed(body, headers, ip) {
+  if (!limitRate(`emb:${ip}`, 60, 60_000)) return fail(429, 'E_RATE', { 'retry-after': '30' });
+  const refOrigin = refererOrigin(headers);
+  if (!refOrigin || !embedParentAllowed(headers, refOrigin)) return fail(403, 'E_REF');
+  const { token, exp } = createEmbedToken(refOrigin, EMBED_TTL_MS);
+  return json(200, { i: token, e: exp });
+}
+
 async function opChallenge(body, headers, ip) {
   if (!limitRate(`ch:${ip}`, 40, 60_000)) return fail(429, 'E_RATE', { 'retry-after': '30' });
   if (!validFid(body.f)) return fail(400, 'E_REQ');
+  const embed = verifyEmbedToken(body.i);
+  if (!embed.ok || !embedParentAllowed(headers, embed.origin)) return fail(401, 'E_EMB');
   const seed = crypto.randomBytes(16).toString('hex');
   const difficulty = POW_DIFFICULTY;
-  const challenge = seal('ch', { s: seed, d: difficulty, f: hashCode(body.f) }, CHALLENGE_TTL_MS);
+  const challenge = seal('ch', {
+    s: seed,
+    d: difficulty,
+    f: hashCode(body.f),
+    e: embed.data.jti,
+    a: embed.origin,
+  }, CHALLENGE_TTL_MS);
   return json(200, { c: challenge, s: seed, d: difficulty });
 }
 
@@ -265,10 +362,13 @@ async function opSession(body, headers, ip) {
   if (!validFid(body.f) || typeof body.c !== 'string' || body.c.length > 2048) return fail(400, 'E_REQ');
   const nonce = String(body.n ?? '');
   if (!/^\d{1,20}$/.test(nonce)) return fail(400, 'E_REQ');
+  const embed = verifyEmbedToken(body.i);
+  if (!embed.ok || !embedParentAllowed(headers, embed.origin)) return fail(401, 'E_EMB');
 
   const opened = unseal(body.c, 'ch');
   if (!opened.ok) return fail(401, 'E_GATE');
   const challenge = opened.data;
+  if (!challenge.e || challenge.e !== embed.data.jti) return fail(401, 'E_EMB');
   if (!safeEqual(challenge.f, hashCode(body.f))) return fail(401, 'E_GATE');
   if (isUsed(challenge.jti)) return fail(401, 'E_GATE');
 
@@ -279,10 +379,17 @@ async function opSession(body, headers, ip) {
   markUsed(challenge.jti, challenge.exp);
   const meta = getMedia().meta;
   const sessionId = crypto.randomBytes(16).toString('hex');
-  const sessionToken = seal('ses', { sid: sessionId, f: challenge.f }, SESSION_TTL_MS);
+  // Sesi tidak boleh hidup melewati masa berlaku ID embed.
+  const sessionExp = Math.min(Date.now() + SESSION_TTL_MS, embed.data.exp);
+  const sessionToken = seal('ses', {
+    sid: sessionId,
+    f: challenge.f,
+    a: embed.origin,
+    be: embed.data.exp,
+  }, Math.max(1000, sessionExp - Date.now()));
   return json(200, {
     t: sessionToken,
-    e: Date.now() + SESSION_TTL_MS,
+    e: sessionExp,
     m: publicMeta(meta),
   });
 }
@@ -378,6 +485,7 @@ export async function handleGateway(request = {}) {
   const method = String(request.method || 'GET').toUpperCase();
   if (method !== 'POST') return fail(405, 'E_METHOD', { allow: 'POST' });
   if (!sameOrigin(headers)) return fail(403, 'E_ORIGIN');
+  if (!refererAllowed(headers)) return fail(403, 'E_REF');
 
   const contentType = String(headers['content-type'] || '').toLowerCase();
   const parsed = parseBody(request.body);
@@ -389,6 +497,7 @@ export async function handleGateway(request = {}) {
   const ip = clientIp(headers);
   const op = parsed.o;
   try {
+    if (op === 'emb') return await opEmbed(parsed, headers, ip);
     if (op === 'ch') return await opChallenge(parsed, headers, ip);
     if (op === 'ses') return await opSession(parsed, headers, ip);
     if (op === 'ls') return await opLease(parsed, headers, ip);
@@ -403,5 +512,6 @@ export async function handleGateway(request = {}) {
 export const gatewayConfig = {
   tokenTtlSeconds: TOKEN_TTL_MS / 1000,
   sessionTtlSeconds: SESSION_TTL_MS / 1000,
+  embedTtlSeconds: EMBED_TTL_MS / 1000,
   powDifficulty: POW_DIFFICULTY,
 };

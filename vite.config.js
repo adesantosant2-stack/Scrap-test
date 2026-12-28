@@ -1,10 +1,51 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import JavaScriptObfuscator from 'javascript-obfuscator';
 import { handleGateway } from './server/gateway.js';
+import { handleEmbed } from './server/embed.js';
 
-/** Middleware lokal: meniru fungsi Vercel /api/gateway untuk dev dan preview. */
+const projectRoot = path.dirname(fileURLToPath(import.meta.url));
+
+const previewHosts = String(process.env.PREVIEW_HOST || process.env.PREVIEW_ALLOWED_HOST || '')
+  .split(',')
+  .map((host) => host.trim())
+  .filter(Boolean);
+
+// Origin proxy preview tetap diizinkan oleh gateway saat dijalankan lokal.
+if (previewHosts.length) {
+  process.env.AYUN_ALLOWED_ORIGINS = [process.env.AYUN_ALLOWED_ORIGINS, ...previewHosts].filter(Boolean).join(',');
+}
+
+function readBody(req, limit = 16384) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buffer.length;
+      if (total > limit) {
+        reject(Object.assign(new Error('Terlalu besar'), { code: 'TOO_LARGE' }));
+        req.destroy();
+        return;
+      }
+      chunks.push(buffer);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function sendResult(res, result, { isHead = false } = {}) {
+  res.statusCode = result.status;
+  for (const [key, value] of Object.entries(result.headers || {})) res.setHeader(key, value);
+  if (isHead || result.body === undefined || result.body === null) res.end();
+  else res.end(result.body);
+}
+
+/** Middleware lokal: meniru fungsi Vercel /api/gateway dan /embed untuk dev dan preview. */
 function gatewayPlugin() {
-  const middleware = () => async (req, res, next) => {
+  const gatewayMiddleware = () => async (req, res, next) => {
     if (req.method !== 'POST') {
       res.statusCode = 405;
       res.setHeader('content-type', 'application/json; charset=utf-8');
@@ -13,39 +54,42 @@ function gatewayPlugin() {
       return;
     }
     try {
-      const chunks = [];
-      let total = 0;
-      for await (const chunk of req) {
-        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        total += buffer.length;
-        if (total > 16384) {
-          res.statusCode = 413;
-          res.setHeader('content-type', 'application/json; charset=utf-8');
-          res.end(JSON.stringify({ e: 'E_REQ' }));
-          return;
-        }
-        chunks.push(buffer);
+      const body = await readBody(req);
+      const result = await handleGateway({ method: req.method, headers: req.headers, body });
+      sendResult(res, result);
+    } catch (error) {
+      if (error?.code === 'TOO_LARGE') {
+        res.statusCode = 413;
+        res.setHeader('content-type', 'application/json; charset=utf-8');
+        res.end(JSON.stringify({ e: 'E_REQ' }));
+        return;
       }
-      const result = await handleGateway({
-        method: req.method,
-        headers: req.headers,
-        body: Buffer.concat(chunks).toString('utf8'),
-      });
-      res.statusCode = result.status;
-      for (const [key, value] of Object.entries(result.headers || {})) res.setHeader(key, value);
-      if (Buffer.isBuffer(result.body)) res.end(result.body);
-      else res.end(result.body ?? '');
+      next(error);
+    }
+  };
+
+  const embedMiddleware = (scriptSrc) => (req, res, next) => {
+    const pathname = String(req.url || '').split('?')[0];
+    if (pathname !== '/embed') return next();
+    try {
+      const result = handleEmbed({ method: req.method, headers: req.headers, url: req.url }, { scriptSrc });
+      sendResult(res, result, { isHead: req.method === 'HEAD' });
     } catch (error) {
       next(error);
     }
   };
+
   return {
     name: 'ayun-gateway',
     configureServer(server) {
-      server.middlewares.use('/api/gateway', middleware());
+      // Mode dev: skrip dimuat langsung dari sumber Vite.
+      server.middlewares.use(embedMiddleware('/src/embed.js'));
+      server.middlewares.use('/api/gateway', gatewayMiddleware());
     },
     configurePreviewServer(server) {
-      server.middlewares.use('/api/gateway', middleware());
+      // Mode preview: memakai hasil build di dist/.
+      server.middlewares.use(embedMiddleware('/embed-player.js'));
+      server.middlewares.use('/api/gateway', gatewayMiddleware());
     },
   };
 }
@@ -92,17 +136,7 @@ function obfuscatePlugin() {
   };
 }
 
-const previewHosts = String(process.env.PREVIEW_HOST || process.env.PREVIEW_ALLOWED_HOST || '')
-  .split(',')
-  .map((host) => host.trim())
-  .filter(Boolean);
-
-// Origin proxy preview tetap diizinkan oleh gateway saat dijalankan lokal.
-if (previewHosts.length) {
-  process.env.AYUN_ALLOWED_ORIGINS = [process.env.AYUN_ALLOWED_ORIGINS, ...previewHosts].filter(Boolean).join(',');
-}
-
-export default defineConfig({
+export default defineConfig(() => ({
   plugins: [gatewayPlugin(), obfuscatePlugin()],
   server: {
     host: '0.0.0.0',
@@ -119,5 +153,17 @@ export default defineConfig({
     cssMinify: true,
     sourcemap: false,
     chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      input: {
+        index: path.join(projectRoot, 'index.html'),
+        embed: path.join(projectRoot, 'src', 'embed.js'),
+      },
+      output: {
+        // Nama tetap untuk chunk embed agar bisa dirujuk oleh halaman /embed dari server.
+        entryFileNames: (chunkInfo) => (chunkInfo.name === 'embed' ? 'embed-player.js' : 'assets/[name]-[hash].js'),
+        chunkFileNames: 'assets/[name]-[hash].js',
+        assetFileNames: 'assets/[name]-[hash][extname]',
+      },
+    },
   },
-});
+}));
